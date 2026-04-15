@@ -1,6 +1,7 @@
 import os
 import json
 import csv
+from tqdm import tqdm
 from dotenv import load_dotenv
 from mistralai.client import Mistral
 from datasets import load_dataset
@@ -133,11 +134,14 @@ if __name__ == "__main__":
     pending = [row for row in ds if row["__index_level_0__"] not in processed_ids]
     print(f"Rows to process: {len(pending)}  (already done: {len(processed_ids)})")
 
-    results_json: list[dict] = []
+    if os.path.exists("results.json"):
+        with open("results.json") as f:
+            results_json: list[dict] = json.load(f)
+    else:
+        results_json: list[dict] = []
     completed_this_run = 0
 
     with Mistral(api_key=os.environ["MISTRAL_API_KEY"]) as client:
-        from tqdm import tqdm
         for row in tqdm(pending, desc="Extracting skills"):
             job_ad = row["Long Description"]
             row_id = row["__index_level_0__"]
