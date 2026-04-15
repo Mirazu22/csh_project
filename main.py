@@ -1,0 +1,133 @@
+import os
+import json
+from dotenv import load_dotenv
+from mistralai.client import Mistral
+from datasets import load_dataset
+
+load_dotenv()
+
+PROMPT_TEMPLATE = """You are a skill extractor for job advertisements.
+
+Extract skills explicitly mentioned in the job ad. Return strictly valid JSON, no prose.
+
+Rules:
+- Preserve source wording as closely as possible.
+- Include multi-word skills ("Spring Boot", "unit testing", "Access Control System").
+- Include: languages, frameworks, tools, platforms, cloud services, methodologies, domain knowledge, and soft/social skills that name a concrete context or obligation.
+- Include language proficiency ("upper-intermediate English", "business-level German").
+- For non-tech roles, extract domain methodologies and tools ("full hiring pipeline", "candidate sourcing", "ATS").
+- Exclude: generic phrases any job could claim without substance ("team player", "good communication", "motivated", "proactive", "interpersonal skills").
+- Use canonical names where possible (e.g., "JavaScript" not "JS", "Node.js" not "nodejs", "C#" not "c sharp")
+- If an item is mentioned by multiple names, list it once in canonical form
+
+For example: The line: "excellent communication skills" → exclude. "Communicate technical trade-offs to C-level stakeholders" → include.
+
+---
+Ad: "We need a Senior Backend Developer. Must have 5+ years with Java, Spring Boot, and PostgreSQL. Experience with Kubernetes and Docker is a plus. Strong communication skills required."
+Output: {{"skills": ["Java", "Spring Boot", "PostgreSQL", "Kubernetes", "Docker"]}}
+
+---
+Ad: "Tech Recruiter for fast-growing startup. You will manage the full hiring pipeline, source candidates via LinkedIn Recruiter, conduct technical screens, and maintain our ATS (Greenhouse). You'll present hiring reports to the VP of Engineering monthly. Upper-intermediate English required."
+Output: {{"skills": ["full hiring pipeline", "LinkedIn Recruiter", "technical screens", "ATS (Greenhouse)", "presenting hiring reports to VP-level stakeholders", "upper-intermediate English"]}}
+
+---
+Ad: {job_ad}
+Output:"""
+
+
+def extract_skills(client: Mistral, job_ad: str) -> tuple[dict, int, int]:
+    """Extract skills from a job advertisement using Mistral.
+
+    Returns (result_dict, prompt_tokens, completion_tokens).
+    """
+    response = client.chat.complete(
+        model="mistral-small-latest",
+        messages=[
+            {"role": "user", "content": PROMPT_TEMPLATE.format(job_ad=job_ad)},
+        ],
+    )
+    content = response.choices[0].message.content.strip()
+    if content.startswith("```"):
+        content = content.split("```", 2)[1]
+        if content.startswith("json"):
+            content = content[4:]
+        content = content.strip()
+    usage = response.usage
+    try:
+        return json.loads(content), usage.prompt_tokens, usage.completion_tokens
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Bad JSON from model: {repr(content[:200])}") from e
+
+
+DATASET_LOCAL_PATH = "dataset"
+
+def get_dataset():
+    if os.path.exists(DATASET_LOCAL_PATH):
+        from datasets import load_from_disk
+        print("Loading dataset from local cache...")
+        return load_from_disk(DATASET_LOCAL_PATH)
+    print("Downloading dataset...")
+    ds = load_dataset("lang-uk/recruitment-dataset-job-descriptions-english", split="train")
+    ds.save_to_disk(DATASET_LOCAL_PATH)
+    print(f"Dataset saved to '{DATASET_LOCAL_PATH}/'")
+    return ds
+
+
+CHECKPOINT_PATH = "checkpoint.json"
+SAVE_EVERY = 50  # persist checkpoint every N completions
+
+
+def load_checkpoint() -> tuple[set[int], int, int]:
+    """Return (processed_ids, prompt_tokens, completion_tokens)."""
+    if not os.path.exists(CHECKPOINT_PATH):
+        return set(), 0, 0
+    with open(CHECKPOINT_PATH) as f:
+        data = json.load(f)
+    return set(data["processed_ids"]), data["prompt_tokens"], data["completion_tokens"]
+
+
+def save_checkpoint(processed_ids: set[int], prompt_tokens: int, completion_tokens: int) -> None:
+    with open(CHECKPOINT_PATH, "w") as f:
+        json.dump(
+            {
+                "processed_ids": list(processed_ids),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            },
+            f,
+        )
+
+
+if __name__ == "__main__":
+    ds = get_dataset()
+    sample = ds.shuffle(seed=42).select(range(100))
+
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    results = []
+
+    with Mistral(api_key=os.environ["MISTRAL_API_KEY"]) as client:
+        for i, row in enumerate(sample):
+            job_ad = row["Long Description"]
+            if not job_ad or not job_ad.strip():
+                print(f"[{i+1}/100] Skipped (empty)")
+                continue
+            try:
+                skills, prompt_tok, completion_tok = extract_skills(client, job_ad)
+                total_prompt_tokens += prompt_tok
+                total_completion_tokens += completion_tok
+                results.append({"index": i, "skills": skills["skills"]})
+                print(f"[{i+1}/100] {len(skills['skills'])} skills | "
+                      f"tokens: {prompt_tok}p / {completion_tok}c")
+            except Exception as e:
+                print(f"[{i+1}/100] Error: {e}")
+
+    print("\n=== Summary ===")
+    print(f"Processed:          {len(results)}/100")
+    print(f"Prompt tokens:      {total_prompt_tokens:,}")
+    print(f"Completion tokens:  {total_completion_tokens:,}")
+    print(f"Total tokens:       {total_prompt_tokens + total_completion_tokens:,}")
+
+    with open("results.json", "w") as f:
+        json.dump(results, f, indent=2)
+    print("\nResults saved to results.json")
