@@ -5,31 +5,31 @@ import asyncio
 from tqdm import tqdm
 from tqdm.asyncio import tqdm as atqdm
 from dotenv import load_dotenv
-from mistralai.client import Mistral
+from openai import OpenAI, AsyncOpenAI
 from datasets import load_dataset
 
 load_dotenv()
 
 # ── Run configuration ──────────────────────────────────────────────
-DRY_RUN = True        # True → 100 rows, sequential. False → full dataset, parallel.
+DRY_RUN = False       # True → DRY_RUN_SAMPLES rows, sequential. False → parallel.
+DRY_RUN_SAMPLES = 10  # Number of rows to process in dry run mode.
+MAX_ROWS = 30_000     # Cap on rows to process. None = full dataset.
 MAX_WORKERS = 10      # Concurrent requests used only when DRY_RUN=False.
+MODEL = "mistralai/mistral-small-2603:nitro"  # OpenRouter model ID
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # ───────────────────────────────────────────────────────────────────
 
 PROMPT_TEMPLATE = """You are a skill extractor for job advertisements.
 
-Extract skills explicitly mentioned in the job ad. Return strictly valid JSON, no prose.
-
+Extract only explicitly mentioned skills. Return a single valid JSON object {{"skills": [...]}}, nothing else.
 Rules:
-- Preserve source wording as closely as possible.
+- Prefer source wording; use canonical names for widely recognized terms ("JavaScript" not "JS", "Node.js" not "nodejs"). List aliases once.
 - Include multi-word skills ("Spring Boot", "unit testing", "Access Control System").
-- Include: languages, frameworks, tools, platforms, cloud services, methodologies, domain knowledge, and soft/social skills that name a concrete context or obligation.
+- Include: languages, frameworks, tools, platforms, cloud services, methodologies, domain knowledge, and soft/social skills only when stated as concrete requirements or work activities.
 - Include language proficiency ("upper-intermediate English", "business-level German").
-- For non-tech roles, extract domain methodologies and tools ("full hiring pipeline", "candidate sourcing", "ATS").
-- Exclude: generic phrases any job could claim without substance ("team player", "good communication", "motivated", "proactive", "interpersonal skills").
-- Use canonical names where possible (e.g., "JavaScript" not "JS", "Node.js" not "nodejs", "C#" not "c sharp")
-- If an item is mentioned by multiple names, list it once in canonical form
-
-For example: The line: "excellent communication skills" → exclude. "Communicate technical trade-offs to C-level stakeholders" → include.
+- Include domain methodologies and tools across roles ("full hiring pipeline", "candidate sourcing", "ATS").
+- Exclude generic phrases that name no specific skill, tool, or method ("team player", "good communication", "motivated"). The bar: "excellent communication skills" → exclude; "communicate trade-offs to C-level stakeholders" → include.
+- Do not infer skills that are only implied.
 
 ---
 Ad: "We need a Senior Backend Developer. Must have 5+ years with Java, Spring Boot, and PostgreSQL. Experience with Kubernetes and Docker is a plus. Strong communication skills required."
@@ -44,13 +44,13 @@ Ad: {job_ad}
 Output:"""
 
 
-def extract_skills(client: Mistral, job_ad: str) -> tuple[dict, int, int]:
-    """Extract skills from a job advertisement using Mistral.
+def extract_skills(client: OpenAI, job_ad: str) -> tuple[dict, int, int]:
+    """Extract skills from a job advertisement via OpenRouter.
 
     Returns (result_dict, prompt_tokens, completion_tokens).
     """
-    response = client.chat.complete(
-        model="mistral-small-latest",
+    response = client.chat.completions.create(
+        model=MODEL,
         messages=[
             {"role": "user", "content": PROMPT_TEMPLATE.format(job_ad=job_ad)},
         ],
@@ -68,10 +68,10 @@ def extract_skills(client: Mistral, job_ad: str) -> tuple[dict, int, int]:
         raise ValueError(f"Bad JSON from model: {repr(content[:200])}") from e
 
 
-async def extract_skills_async(client: Mistral, job_ad: str) -> tuple[dict, int, int]:
+async def extract_skills_async(client: AsyncOpenAI, job_ad: str) -> tuple[dict, int, int]:
     """Async version of extract_skills. Returns (result_dict, prompt_tokens, completion_tokens)."""
-    response = await client.chat.complete_async(
-        model="mistral-small-latest",
+    response = await client.chat.completions.create(
+        model=MODEL,
         messages=[
             {"role": "user", "content": PROMPT_TEMPLATE.format(job_ad=job_ad)},
         ],
@@ -90,7 +90,7 @@ async def extract_skills_async(client: Mistral, job_ad: str) -> tuple[dict, int,
 
 
 async def run_parallel(
-    client: Mistral,
+    client: AsyncOpenAI,
     pending: list[dict],
     processed_ids: set[int],
     results_json: list[dict],
@@ -198,10 +198,13 @@ if __name__ == "__main__":
     ds = get_dataset()
 
     if DRY_RUN:
-        ds = ds.shuffle(seed=42).select(range(100))
+        ds = ds.shuffle(seed=42).select(range(DRY_RUN_SAMPLES))
+    elif MAX_ROWS is not None:
+        ds = ds.select(range(MAX_ROWS))
 
     processed_ids, total_prompt_tokens, total_completion_tokens = load_checkpoint()
     pending = [row for row in ds if row["__index_level_0__"] not in processed_ids]
+    true_empty = sum(1 for row in pending if not row["Long Description"] or not str(row["Long Description"]).strip())
     print(f"Rows to process: {len(pending)}  (already done: {len(processed_ids)})")
 
     if os.path.exists("results.json"):
@@ -209,40 +212,45 @@ if __name__ == "__main__":
             results_json: list[dict] = json.load(f)
     else:
         results_json: list[dict] = []
+    results_before = len(results_json)
     completed_this_run = 0
 
-    with Mistral(api_key=os.environ["MISTRAL_API_KEY"]) as client:
-        if DRY_RUN:
-            for row in tqdm(pending, desc="Extracting skills"):
-                job_ad = row["Long Description"]
-                row_id = row["__index_level_0__"]
-                if not job_ad or not job_ad.strip():
-                    processed_ids.add(row_id)
-                    continue
-                try:
-                    skills_dict, prompt_tok, completion_tok = extract_skills(client, job_ad)
-                    skills = skills_dict["skills"]
-                    total_prompt_tokens += prompt_tok
-                    total_completion_tokens += completion_tok
-                    processed_ids.add(row_id)
-                    results_json.append({"id": row_id, "skills": skills})
-                    append_to_csv(row, skills)
-                    completed_this_run += 1
-                    if completed_this_run % SAVE_EVERY == 0:
-                        save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
-                        with open("results.json", "w") as f:
-                            json.dump(results_json, f, indent=2)
-                except Exception as e:
-                    tqdm.write(f"Error on id={row_id}: {e}")
-        else:
-            results_json, total_prompt_tokens, total_completion_tokens = asyncio.run(
-                run_parallel(client, pending, processed_ids, results_json, total_prompt_tokens, total_completion_tokens)
-            )
-            completed_this_run = len(results_json)
+    if DRY_RUN:
+        client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=os.environ["OPENROUTER_API_KEY"])
+        for row in tqdm(pending, desc="Extracting skills"):
+            job_ad = row["Long Description"]
+            row_id = row["__index_level_0__"]
+            if not job_ad or not job_ad.strip():
+                processed_ids.add(row_id)
+                continue
+            try:
+                skills_dict, prompt_tok, completion_tok = extract_skills(client, job_ad)
+                skills = skills_dict["skills"]
+                total_prompt_tokens += prompt_tok
+                total_completion_tokens += completion_tok
+                processed_ids.add(row_id)
+                results_json.append({"id": row_id, "skills": skills})
+                append_to_csv(row, skills)
+                completed_this_run += 1
+                if completed_this_run % SAVE_EVERY == 0:
+                    save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
+                    with open("results.json", "w") as f:
+                        json.dump(results_json, f, indent=2)
+            except Exception as e:
+                tqdm.write(f"Error on id={row_id}: {e}")
+    else:
+        async_client = AsyncOpenAI(base_url=OPENROUTER_BASE_URL, api_key=os.environ["OPENROUTER_API_KEY"])
+        results_json, total_prompt_tokens, total_completion_tokens = asyncio.run(
+            run_parallel(async_client, pending, processed_ids, results_json, total_prompt_tokens, total_completion_tokens)
+        )
+        completed_this_run = len(results_json) - results_before
 
     save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
     with open("results.json", "w") as f:
         json.dump(results_json, f, indent=2)
+
+    api_calls = len(pending) - true_empty
+    failed = api_calls - completed_this_run
 
     print("\n=== Summary ===")
     print(f"Processed this run: {completed_this_run}")
@@ -251,3 +259,9 @@ if __name__ == "__main__":
     print(f"Completion tokens:  {total_completion_tokens:,}")
     print(f"Total tokens:       {total_prompt_tokens + total_completion_tokens:,}")
     print("Results saved to results.json and results.csv")
+    print("\n=== Accounting ===")
+    print(f"Pending rows:       {len(pending)}")
+    print(f"True empty ads:     {true_empty}")
+    print(f"API calls made:     {api_calls}  (pending - empty)")
+    print(f"Successful outputs: {completed_this_run}")
+    print(f"Failed/dropped:     {failed}  (will retry next run)")
