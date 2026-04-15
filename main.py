@@ -7,6 +7,11 @@ from datasets import load_dataset
 
 load_dotenv()
 
+# ── Run configuration ──────────────────────────────────────────────
+DRY_RUN = True        # True → 100 rows, sequential. False → full dataset, parallel.
+MAX_WORKERS = 10      # Concurrent requests used only when DRY_RUN=False.
+# ───────────────────────────────────────────────────────────────────
+
 PROMPT_TEMPLATE = """You are a skill extractor for job advertisements.
 
 Extract skills explicitly mentioned in the job ad. Return strictly valid JSON, no prose.
@@ -120,34 +125,49 @@ def append_to_csv(row: dict, skills: list[str]) -> None:
 
 if __name__ == "__main__":
     ds = get_dataset()
-    sample = ds.shuffle(seed=42).select(range(100))
 
-    total_prompt_tokens = 0
-    total_completion_tokens = 0
-    results = []
+    if DRY_RUN:
+        ds = ds.shuffle(seed=42).select(range(100))
+
+    processed_ids, total_prompt_tokens, total_completion_tokens = load_checkpoint()
+    pending = [row for row in ds if row["__index_level_0__"] not in processed_ids]
+    print(f"Rows to process: {len(pending)}  (already done: {len(processed_ids)})")
+
+    results_json: list[dict] = []
+    completed_this_run = 0
 
     with Mistral(api_key=os.environ["MISTRAL_API_KEY"]) as client:
-        for i, row in enumerate(sample):
+        from tqdm import tqdm
+        for row in tqdm(pending, desc="Extracting skills"):
             job_ad = row["Long Description"]
+            row_id = row["__index_level_0__"]
             if not job_ad or not job_ad.strip():
-                print(f"[{i+1}/100] Skipped (empty)")
+                processed_ids.add(row_id)
                 continue
             try:
-                skills, prompt_tok, completion_tok = extract_skills(client, job_ad)
+                skills_dict, prompt_tok, completion_tok = extract_skills(client, job_ad)
+                skills = skills_dict["skills"]
                 total_prompt_tokens += prompt_tok
                 total_completion_tokens += completion_tok
-                results.append({"index": i, "skills": skills["skills"]})
-                print(f"[{i+1}/100] {len(skills['skills'])} skills | "
-                      f"tokens: {prompt_tok}p / {completion_tok}c")
+                processed_ids.add(row_id)
+                results_json.append({"id": row_id, "skills": skills})
+                append_to_csv(row, skills)
+                completed_this_run += 1
+                if completed_this_run % SAVE_EVERY == 0:
+                    save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
+                    with open("results.json", "w") as f:
+                        json.dump(results_json, f, indent=2)
             except Exception as e:
-                print(f"[{i+1}/100] Error: {e}")
+                tqdm.write(f"Error on id={row_id}: {e}")
+
+    save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
+    with open("results.json", "w") as f:
+        json.dump(results_json, f, indent=2)
 
     print("\n=== Summary ===")
-    print(f"Processed:          {len(results)}/100")
+    print(f"Processed this run: {completed_this_run}")
+    print(f"Total processed:    {len(processed_ids)}")
     print(f"Prompt tokens:      {total_prompt_tokens:,}")
     print(f"Completion tokens:  {total_completion_tokens:,}")
     print(f"Total tokens:       {total_prompt_tokens + total_completion_tokens:,}")
-
-    with open("results.json", "w") as f:
-        json.dump(results, f, indent=2)
-    print("\nResults saved to results.json")
+    print("Results saved to results.json and results.csv")
