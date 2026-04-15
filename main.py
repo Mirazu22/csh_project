@@ -3,6 +3,7 @@ import json
 import csv
 import asyncio
 from tqdm import tqdm
+from tqdm.asyncio import tqdm as atqdm
 from dotenv import load_dotenv
 from mistralai.client import Mistral
 from datasets import load_dataset
@@ -92,6 +93,7 @@ async def run_parallel(
     client: Mistral,
     pending: list[dict],
     processed_ids: set[int],
+    results_json: list[dict],
     total_prompt_tokens: int,
     total_completion_tokens: int,
 ) -> tuple[list[dict], int, int]:
@@ -99,35 +101,38 @@ async def run_parallel(
     Returns (results_json, total_prompt_tokens, total_completion_tokens).
     """
     semaphore = asyncio.Semaphore(MAX_WORKERS)
-    results_json: list[dict] = []
     completed = 0
 
-    async def process_one(row: dict) -> None:
-        nonlocal total_prompt_tokens, total_completion_tokens, completed
+    async def process_one(row: dict) -> tuple[int, int]:
+        """Returns (prompt_tokens_used, completion_tokens_used) for this row."""
         job_ad = row["Long Description"]
         row_id = row["__index_level_0__"]
         if not job_ad or not job_ad.strip():
             processed_ids.add(row_id)
-            return
+            return 0, 0
         async with semaphore:
             try:
                 skills_dict, prompt_tok, completion_tok = await extract_skills_async(client, job_ad)
                 skills = skills_dict["skills"]
-                total_prompt_tokens += prompt_tok
-                total_completion_tokens += completion_tok
                 processed_ids.add(row_id)
                 results_json.append({"id": row_id, "skills": skills})
                 append_to_csv(row, skills)
-                completed += 1
-                if completed % SAVE_EVERY == 0:
-                    save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
-                    with open("results.json", "w") as f:
-                        json.dump(results_json, f, indent=2)
+                return prompt_tok, completion_tok
             except Exception as e:
                 print(f"Error on id={row_id}: {e}")
+                return 0, 0
 
-    from tqdm.asyncio import tqdm as atqdm
-    await atqdm.gather(*[process_one(row) for row in pending], desc="Extracting skills")
+    token_pairs = await atqdm.gather(*[process_one(row) for row in pending], desc="Extracting skills")
+    for prompt_tok, completion_tok in token_pairs:
+        total_prompt_tokens += prompt_tok
+        total_completion_tokens += completion_tok
+        if prompt_tok > 0:  # only count actual completions
+            completed += 1
+            if completed % SAVE_EVERY == 0:
+                save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
+                with open("results.json", "w") as f:
+                    json.dump(results_json, f, indent=2)
+
     return results_json, total_prompt_tokens, total_completion_tokens
 
 
@@ -231,7 +236,7 @@ if __name__ == "__main__":
                     tqdm.write(f"Error on id={row_id}: {e}")
         else:
             results_json, total_prompt_tokens, total_completion_tokens = asyncio.run(
-                run_parallel(client, pending, processed_ids, total_prompt_tokens, total_completion_tokens)
+                run_parallel(client, pending, processed_ids, results_json, total_prompt_tokens, total_completion_tokens)
             )
             completed_this_run = len(results_json)
 
