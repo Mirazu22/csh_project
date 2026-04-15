@@ -1,5 +1,6 @@
 import os
 import json
+import csv
 from dotenv import load_dotenv
 from mistralai.client import Mistral
 from datasets import load_dataset
@@ -96,6 +97,25 @@ def save_checkpoint(processed_ids: set[int], prompt_tokens: int, completion_toke
             },
             f,
         )
+
+
+CSV_PATH = "results.csv"
+DATASET_COLUMNS = [
+    "Position", "Long Description", "Company Name", "Exp Years",
+    "Primary Keyword", "English Level", "Published",
+    "Long Description_lang", "id", "__index_level_0__",
+]
+
+
+def append_to_csv(row: dict, skills: list[str]) -> None:
+    """Append one result row to results.csv, writing header on first call."""
+    file_exists = os.path.exists(CSV_PATH)
+    with open(CSV_PATH, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=DATASET_COLUMNS + ["skills"])
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow({**{col: row.get(col, "") for col in DATASET_COLUMNS},
+                         "skills": json.dumps(skills)})
 
 
 if __name__ == "__main__":
