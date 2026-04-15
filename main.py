@@ -1,6 +1,7 @@
 import os
 import json
 import csv
+import asyncio
 from tqdm import tqdm
 from dotenv import load_dotenv
 from mistralai.client import Mistral
@@ -64,6 +65,70 @@ def extract_skills(client: Mistral, job_ad: str) -> tuple[dict, int, int]:
         return json.loads(content), usage.prompt_tokens, usage.completion_tokens
     except json.JSONDecodeError as e:
         raise ValueError(f"Bad JSON from model: {repr(content[:200])}") from e
+
+
+async def extract_skills_async(client: Mistral, job_ad: str) -> tuple[dict, int, int]:
+    """Async version of extract_skills. Returns (result_dict, prompt_tokens, completion_tokens)."""
+    response = await client.chat.complete_async(
+        model="mistral-small-latest",
+        messages=[
+            {"role": "user", "content": PROMPT_TEMPLATE.format(job_ad=job_ad)},
+        ],
+    )
+    content = response.choices[0].message.content.strip()
+    if content.startswith("```"):
+        content = content.split("```", 2)[1]
+        if content.startswith("json"):
+            content = content[4:]
+        content = content.strip()
+    usage = response.usage
+    try:
+        return json.loads(content), usage.prompt_tokens, usage.completion_tokens
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Bad JSON from model: {repr(content[:200])}") from e
+
+
+async def run_parallel(
+    client: Mistral,
+    pending: list[dict],
+    processed_ids: set[int],
+    total_prompt_tokens: int,
+    total_completion_tokens: int,
+) -> tuple[list[dict], int, int]:
+    """Process pending rows with MAX_WORKERS concurrency.
+    Returns (results_json, total_prompt_tokens, total_completion_tokens).
+    """
+    semaphore = asyncio.Semaphore(MAX_WORKERS)
+    results_json: list[dict] = []
+    completed = 0
+
+    async def process_one(row: dict) -> None:
+        nonlocal total_prompt_tokens, total_completion_tokens, completed
+        job_ad = row["Long Description"]
+        row_id = row["__index_level_0__"]
+        if not job_ad or not job_ad.strip():
+            processed_ids.add(row_id)
+            return
+        async with semaphore:
+            try:
+                skills_dict, prompt_tok, completion_tok = await extract_skills_async(client, job_ad)
+                skills = skills_dict["skills"]
+                total_prompt_tokens += prompt_tok
+                total_completion_tokens += completion_tok
+                processed_ids.add(row_id)
+                results_json.append({"id": row_id, "skills": skills})
+                append_to_csv(row, skills)
+                completed += 1
+                if completed % SAVE_EVERY == 0:
+                    save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
+                    with open("results.json", "w") as f:
+                        json.dump(results_json, f, indent=2)
+            except Exception as e:
+                print(f"Error on id={row_id}: {e}")
+
+    from tqdm.asyncio import tqdm as atqdm
+    await atqdm.gather(*[process_one(row) for row in pending], desc="Extracting skills")
+    return results_json, total_prompt_tokens, total_completion_tokens
 
 
 DATASET_LOCAL_PATH = "dataset"
@@ -142,27 +207,33 @@ if __name__ == "__main__":
     completed_this_run = 0
 
     with Mistral(api_key=os.environ["MISTRAL_API_KEY"]) as client:
-        for row in tqdm(pending, desc="Extracting skills"):
-            job_ad = row["Long Description"]
-            row_id = row["__index_level_0__"]
-            if not job_ad or not job_ad.strip():
-                processed_ids.add(row_id)
-                continue
-            try:
-                skills_dict, prompt_tok, completion_tok = extract_skills(client, job_ad)
-                skills = skills_dict["skills"]
-                total_prompt_tokens += prompt_tok
-                total_completion_tokens += completion_tok
-                processed_ids.add(row_id)
-                results_json.append({"id": row_id, "skills": skills})
-                append_to_csv(row, skills)
-                completed_this_run += 1
-                if completed_this_run % SAVE_EVERY == 0:
-                    save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
-                    with open("results.json", "w") as f:
-                        json.dump(results_json, f, indent=2)
-            except Exception as e:
-                tqdm.write(f"Error on id={row_id}: {e}")
+        if DRY_RUN:
+            for row in tqdm(pending, desc="Extracting skills"):
+                job_ad = row["Long Description"]
+                row_id = row["__index_level_0__"]
+                if not job_ad or not job_ad.strip():
+                    processed_ids.add(row_id)
+                    continue
+                try:
+                    skills_dict, prompt_tok, completion_tok = extract_skills(client, job_ad)
+                    skills = skills_dict["skills"]
+                    total_prompt_tokens += prompt_tok
+                    total_completion_tokens += completion_tok
+                    processed_ids.add(row_id)
+                    results_json.append({"id": row_id, "skills": skills})
+                    append_to_csv(row, skills)
+                    completed_this_run += 1
+                    if completed_this_run % SAVE_EVERY == 0:
+                        save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
+                        with open("results.json", "w") as f:
+                            json.dump(results_json, f, indent=2)
+                except Exception as e:
+                    tqdm.write(f"Error on id={row_id}: {e}")
+        else:
+            results_json, total_prompt_tokens, total_completion_tokens = asyncio.run(
+                run_parallel(client, pending, processed_ids, total_prompt_tokens, total_completion_tokens)
+            )
+            completed_this_run = len(results_json)
 
     save_checkpoint(processed_ids, total_prompt_tokens, total_completion_tokens)
     with open("results.json", "w") as f:
